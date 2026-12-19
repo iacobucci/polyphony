@@ -1,6 +1,6 @@
 # Polyphony
 
-![](./data/icons/io.github.iacobucci.Polyphony-symbolic.svg)
+![](./data/icons/io.github.iacobucci.Polyphony.svg)
 
 A fast, lightweight, native **Rust** rewrite of [Monophony](https://gitlab.com/zehkira/monophony) built with **GTK4**, **Libadwaita**, **GStreamer** (`playbin3`), **Tokio**, **Reqwest**, and **zbus**.
 
