@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Polyphony
+Comment=Native Rust YouTube Music client
+Exec=polyphony
+Icon=io.github.iacobucci.Polyphony
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Music;GNOME;GTK;
+Keywords=Music;Audio;YouTube;Streaming;Player;
+SingleMainWindow=true
+StartupNotify=false
+X-Purism-FormFactor=Workstation;Mobile;

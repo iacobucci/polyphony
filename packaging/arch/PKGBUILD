@@ -1,0 +1,54 @@
+# Maintainer: Valerio Iacobucci
+pkgname=polyphony-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust GTK4/Libadwaita YouTube Music client with GNOME Shell search provider"
+arch=('x86_64')
+url="https://github.com/iacobucci/polyphony"
+license=('0BSD')
+depends=(
+    'gtk4'
+    'libadwaita'
+    'gstreamer'
+    'gst-plugins-base'
+    'gst-plugins-good'
+    'gst-plugins-bad'
+    'gst-libav'
+    'glib2'
+    'gdk-pixbuf2'
+    'hicolor-icon-theme'
+)
+optdepends=(
+    'yt-dlp: fallback stream extraction and offline downloads'
+    'ffmpeg: metadata embedding for offline downloads'
+)
+provides=('polyphony')
+conflicts=('polyphony')
+source=("https://github.com/iacobucci/polyphony/releases/download/v${pkgver}/polyphony-${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('0340d65edeb7b47ec0761c06ccfa6a92f42be5e90e6f6b06f953160de5547f98')
+
+package() {
+    local _dir="${srcdir}/polyphony-${pkgver}-x86_64-linux"
+
+    install -Dm755 "${_dir}/polyphony" \
+        "${pkgdir}/usr/bin/polyphony"
+    install -Dm755 "${_dir}/polyphony-search-provider" \
+        "${pkgdir}/usr/bin/polyphony-search-provider"
+
+    install -Dm644 "${_dir}/data/io.github.iacobucci.Polyphony.desktop" \
+        "${pkgdir}/usr/share/applications/io.github.iacobucci.Polyphony.desktop"
+    install -Dm644 "${_dir}/data/io.github.iacobucci.Polyphony.search-provider.ini" \
+        "${pkgdir}/usr/share/gnome-shell/search-providers/io.github.iacobucci.Polyphony.search-provider.ini"
+    install -Dm644 "${_dir}/data/io.github.iacobucci.Polyphony.SearchProvider.service" \
+        "${pkgdir}/usr/share/dbus-1/services/io.github.iacobucci.Polyphony.SearchProvider.service"
+
+    install -Dm644 "${_dir}/data/icons/io.github.iacobucci.Polyphony.svg" \
+        "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.iacobucci.Polyphony.svg"
+    install -Dm644 "${_dir}/data/icons/io.github.iacobucci.Polyphony-symbolic.svg" \
+        "${pkgdir}/usr/share/icons/hicolor/symbolic/apps/io.github.iacobucci.Polyphony-symbolic.svg"
+
+    install -Dm644 "${_dir}/LICENSE" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "${_dir}/README.md" \
+        "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

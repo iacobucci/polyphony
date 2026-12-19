@@ -1,0 +1,49 @@
+[package]
+name = "polyphony"
+version = "0.1.0"
+edition = "2024"
+license = "0BSD"
+description = "Native Rust GTK4/Libadwaita YouTube Music client compatible with Monophony"
+default-run = "polyphony"
+
+[lib]
+name = "polyphony"
+path = "src/lib.rs"
+
+[[bin]]
+name = "polyphony"
+path = "src/bin/polyphony.rs"
+
+[[bin]]
+name = "polyphony-search-provider"
+path = "src/bin/polyphony_search_provider.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.10", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_6"] }
+gstreamer = "0.24"
+gstreamer-audio = "0.24"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "fs", "time", "signal", "macros"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip"] }
+futures-util = "0.3"
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+regex = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
+url = "2"
+percent-encoding = "2"
+clap = { version = "4", features = ["derive"] }
+fastrand = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
