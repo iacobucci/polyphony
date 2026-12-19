@@ -48,6 +48,49 @@ pub fn run(launch: LaunchArgs) {
         .flags(gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
 
+    // Register CLI options so GLib forwards them to the primary instance via D-Bus
+    // when Polyphony is already running (e.g. from GNOME Shell Search Provider).
+    app.add_main_option(
+        "search",
+        gtk::glib::Char::from(b's'),
+        gtk::glib::OptionFlags::NONE,
+        gtk::glib::OptionArg::String,
+        "Search query",
+        Some("QUERY"),
+    );
+    app.add_main_option(
+        "play-song",
+        gtk::glib::Char::from(0),
+        gtk::glib::OptionFlags::NONE,
+        gtk::glib::OptionArg::String,
+        "Play song by YouTube ID",
+        Some("ID"),
+    );
+    app.add_main_option(
+        "play-group",
+        gtk::glib::Char::from(0),
+        gtk::glib::OptionFlags::NONE,
+        gtk::glib::OptionArg::String,
+        "Play playlist or album by ID",
+        Some("ID"),
+    );
+    app.add_main_option(
+        "title",
+        gtk::glib::Char::from(0),
+        gtk::glib::OptionFlags::NONE,
+        gtk::glib::OptionArg::String,
+        "Song or group title",
+        Some("TITLE"),
+    );
+    app.add_main_option(
+        "artist",
+        gtk::glib::Char::from(0),
+        gtk::glib::OptionFlags::NONE,
+        gtk::glib::OptionArg::String,
+        "Song artist",
+        Some("ARTIST"),
+    );
+
     let state_slot: Rc<RefCell<Option<Rc<RefCell<WindowState>>>>> = Rc::new(RefCell::new(None));
     let pending_launch = Rc::new(RefCell::new(Some(launch)));
 
@@ -105,7 +148,10 @@ pub fn run(launch: LaunchArgs) {
         let state_slot = state_slot.clone();
         let pending_launch = pending_launch.clone();
         app.connect_command_line(move |app, cmdline| {
-            let args = parse_gio_args(&cmdline.arguments());
+            let mut args = parse_options_dict(&cmdline.options_dict());
+            if args.search.is_none() && args.play_song.is_none() && args.play_group.is_none() {
+                args = parse_gio_args(&cmdline.arguments());
+            }
             let has_args = args.search.is_some()
                 || args.play_song.is_some()
                 || args.play_group.is_some();
@@ -143,9 +189,18 @@ pub fn run(launch: LaunchArgs) {
         });
     }
 
-    // Run without forwarding custom CLI flags to GTK
-    let empty: [&str; 0] = [];
-    app.run_with_args(&empty);
+    // Forward real process arguments so single-instance D-Bus activation receives CLI flags.
+    app.run();
+}
+
+fn parse_options_dict(dict: &gtk::glib::VariantDict) -> LaunchArgs {
+    LaunchArgs {
+        search: dict.lookup::<String>("search").ok().flatten(),
+        play_song: dict.lookup::<String>("play-song").ok().flatten(),
+        play_group: dict.lookup::<String>("play-group").ok().flatten(),
+        title: dict.lookup::<String>("title").ok().flatten(),
+        artist: dict.lookup::<String>("artist").ok().flatten(),
+    }
 }
 
 fn parse_gio_args(raw: &[std::ffi::OsString]) -> LaunchArgs {
@@ -158,32 +213,42 @@ fn parse_gio_args(raw: &[std::ffi::OsString]) -> LaunchArgs {
     let mut i = 0;
     let mut positional = Vec::new();
     while i < strs.len() {
-        match strs[i].as_str() {
-            "-s" | "--search" if i + 1 < strs.len() => {
-                out.search = Some(strs[i + 1].clone());
-                i += 2;
-            }
-            "--play-song" if i + 1 < strs.len() => {
-                out.play_song = Some(strs[i + 1].clone());
-                i += 2;
-            }
-            "--play-group" if i + 1 < strs.len() => {
-                out.play_group = Some(strs[i + 1].clone());
-                i += 2;
-            }
-            "--title" if i + 1 < strs.len() => {
-                out.title = Some(strs[i + 1].clone());
-                i += 2;
-            }
-            "--artist" if i + 1 < strs.len() => {
-                out.artist = Some(strs[i + 1].clone());
-                i += 2;
-            }
-            other if !other.starts_with('-') => {
-                positional.push(other.to_string());
-                i += 1;
-            }
-            _ => i += 1,
+        let s = strs[i].as_str();
+        if let Some(v) = s.strip_prefix("--search=") {
+            out.search = Some(v.to_string());
+            i += 1;
+        } else if let Some(v) = s.strip_prefix("--play-song=") {
+            out.play_song = Some(v.to_string());
+            i += 1;
+        } else if let Some(v) = s.strip_prefix("--play-group=") {
+            out.play_group = Some(v.to_string());
+            i += 1;
+        } else if let Some(v) = s.strip_prefix("--title=") {
+            out.title = Some(v.to_string());
+            i += 1;
+        } else if let Some(v) = s.strip_prefix("--artist=") {
+            out.artist = Some(v.to_string());
+            i += 1;
+        } else if matches!(s, "-s" | "--search") && i + 1 < strs.len() {
+            out.search = Some(strs[i + 1].clone());
+            i += 2;
+        } else if s == "--play-song" && i + 1 < strs.len() {
+            out.play_song = Some(strs[i + 1].clone());
+            i += 2;
+        } else if s == "--play-group" && i + 1 < strs.len() {
+            out.play_group = Some(strs[i + 1].clone());
+            i += 2;
+        } else if s == "--title" && i + 1 < strs.len() {
+            out.title = Some(strs[i + 1].clone());
+            i += 2;
+        } else if s == "--artist" && i + 1 < strs.len() {
+            out.artist = Some(strs[i + 1].clone());
+            i += 2;
+        } else if !s.starts_with('-') {
+            positional.push(s.to_string());
+            i += 1;
+        } else {
+            i += 1;
         }
     }
     if out.search.is_none()

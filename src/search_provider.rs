@@ -2,7 +2,7 @@ use crate::constants::{APP_ID, SEARCH_PROVIDER_BUS_NAME, SEARCH_PROVIDER_PATH};
 use crate::models::SuggestionKind;
 use crate::yt::YtClient;
 use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use zbus::zvariant::Value;
@@ -33,7 +33,16 @@ fn spawn_polyphony(args: &[String]) {
         .filter(|p| p.is_file())
         .unwrap_or_else(|| std::path::PathBuf::from("polyphony"));
 
-    let _ = Command::new(bin).args(args).spawn();
+    tracing::info!("Launching {:?} with {:?}", bin, args);
+    if let Err(err) = Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        tracing::warn!("Failed to spawn {:?}: {err}", bin);
+    }
 }
 
 #[interface(name = "org.gnome.Shell.SearchProvider2")]
@@ -74,17 +83,16 @@ impl SearchProviderIface {
     }
 
     async fn activate_result(&self, identifier: String, _terms: Vec<String>, _timestamp: u32) {
+        tracing::info!("SearchProvider ActivateResult: {identifier}");
         let meta = self.inner.metas.lock().await.get(&identifier).cloned();
         if let Some(q) = identifier.strip_prefix("search:") {
-            spawn_polyphony(&["--search".to_string(), q.to_string()]);
+            spawn_polyphony(&[format!("--search={q}")]);
         } else if let Some(vid) = identifier.strip_prefix("song:") {
-            let mut args = vec!["--play-song".to_string(), vid.to_string()];
+            let mut args = vec![format!("--play-song={vid}")];
             if let Some(m) = meta {
-                args.push("--title".to_string());
-                args.push(m.title);
+                args.push(format!("--title={}", m.title));
                 if !m.artist.is_empty() {
-                    args.push("--artist".to_string());
-                    args.push(m.artist);
+                    args.push(format!("--artist={}", m.artist));
                 }
             }
             spawn_polyphony(&args);
@@ -92,10 +100,9 @@ impl SearchProviderIface {
             .strip_prefix("playlist:")
             .or_else(|| identifier.strip_prefix("album:"))
         {
-            let mut args = vec!["--play-group".to_string(), gid.to_string()];
+            let mut args = vec![format!("--play-group={gid}")];
             if let Some(m) = meta {
-                args.push("--title".to_string());
-                args.push(m.title);
+                args.push(format!("--title={}", m.title));
             }
             spawn_polyphony(&args);
         }
@@ -103,7 +110,8 @@ impl SearchProviderIface {
 
     async fn launch_search(&self, terms: Vec<String>, _timestamp: u32) {
         let query = terms.join(" ");
-        spawn_polyphony(&["--search".to_string(), query]);
+        tracing::info!("SearchProvider LaunchSearch: {query}");
+        spawn_polyphony(&[format!("--search={query}")]);
     }
 }
 
