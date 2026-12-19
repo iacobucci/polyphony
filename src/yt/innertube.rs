@@ -166,11 +166,13 @@ fn parse_runs_artist_and_length(runs: &[Value]) -> (Artist, TimeString) {
         if artist.name.is_empty()
             && !matches!(
                 text.to_lowercase().as_str(),
-                "song" | "video" | "album" | "single" | "ep" | "playlist" | "artist"
+                "song" | "video" | "album" | "single" | "ep" | "playlist" | "artist" | "podcast" | "episode"
             )
             && !text.ends_with("plays")
             && !text.ends_with("views")
             && !text.ends_with("subscribers")
+            && !text.ends_with("monthly audience")
+            && !text.ends_with("songs")
             && !text.chars().all(|c| c.is_ascii_digit())
         {
             artist.name = text.to_string();
@@ -433,10 +435,73 @@ pub async fn search(
         Err(_) => post_innertube(http, "search", body, ClientProfile::WebRemix, None, "").await?,
     };
 
-    let mut results = SearchResults::default();
+    Ok(parse_search_response(&data, filter))
+}
 
-    // Parse card shelf top result if present
-    for card in find_all_by_key(&data, "musicCardShelfRenderer") {
+fn item_kind_hint(renderer: &Value) -> &'static str {
+    let first = flex_column_runs(renderer, 1)
+        .and_then(|runs| runs.first())
+        .and_then(|r| r.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    match first.as_str() {
+        "song" => "songs",
+        "video" => "videos",
+        "album" | "single" | "ep" => "albums",
+        "playlist" => "playlists",
+        "artist" => "artists",
+        _ => "",
+    }
+}
+
+fn push_search_item(
+    results: &mut SearchResults,
+    seen: &mut HashSet<String>,
+    parsed: SearchItem,
+    bucket_hint: &str,
+) {
+    match parsed {
+        SearchItem::Song(song) => {
+            if song.yt_id.is_empty() || !seen.insert(format!("s:{}", song.yt_id)) {
+                return;
+            }
+            if bucket_hint == "videos" {
+                results.videos.push(song);
+            } else {
+                results.songs.push(song);
+            }
+        }
+        SearchItem::Group(group) => {
+            if group.yt_id.is_empty() || !seen.insert(format!("g:{}", group.yt_id)) {
+                return;
+            }
+            if bucket_hint == "albums"
+                || group.yt_id.starts_with("MPREb")
+                || group.yt_id.starts_with("OLAK")
+            {
+                results.albums.push(group);
+            } else {
+                results.playlists.push(group);
+            }
+        }
+        SearchItem::Artist(artist) => {
+            if artist.yt_id.is_empty() || !seen.insert(format!("a:{}", artist.yt_id)) {
+                return;
+            }
+            results.artists.push(artist);
+        }
+    }
+}
+
+fn parse_search_response(data: &Value, filter: Option<&str>) -> SearchResults {
+    let mut results = SearchResults::default();
+    let mut seen = HashSet::new();
+
+    // 1. Parse Top Result card + its embedded related songs/items
+    let mut top_artist_for_card: Option<Artist> = None;
+    for card in find_all_by_key(data, "musicCardShelfRenderer") {
         let title = runs_text(card.get("title").unwrap_or(&Value::Null));
         if title.is_empty() {
             continue;
@@ -453,6 +518,7 @@ pub async fn search(
             .or_else(|| card.pointer("/buttons/0/buttonRenderer/command/watchEndpoint/videoId"))
             .and_then(Value::as_str)
         {
+            seen.insert(format!("s:{vid}"));
             results.top_result = Some(SearchItem::Song(Arc::new(Song {
                 title,
                 author: artist,
@@ -468,10 +534,20 @@ pub async fn search(
                 .pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if page_type.contains("ARTIST") {
-                results.top_result = Some(SearchItem::Artist(Artist::new(title, bid)));
+            let sub_kind = sub_runs
+                .first()
+                .and_then(|r| r.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            if page_type.contains("ARTIST") || sub_kind == "artist" {
+                let art = Artist::new(title, bid);
+                seen.insert(format!("a:{bid}"));
+                top_artist_for_card = Some(art.clone());
+                results.top_result = Some(SearchItem::Artist(art));
             } else {
                 let clean = bid.strip_prefix("VL").unwrap_or(bid).to_string();
+                seen.insert(format!("g:{clean}"));
                 results.top_result = Some(SearchItem::Group(Group {
                     title,
                     author: artist,
@@ -481,9 +557,30 @@ pub async fn search(
                 }));
             }
         }
+
+        // Embedded items inside the Top Result card (e.g. top songs of searched artist)
+        if let Some(contents) = card.get("contents").and_then(Value::as_array) {
+            for c in contents {
+                let Some(renderer) = c.get("musicResponsiveListItemRenderer") else {
+                    continue;
+                };
+                let Some(mut parsed) = parse_responsive_item(renderer) else {
+                    continue;
+                };
+                if let SearchItem::Song(ref mut s) = parsed
+                    && s.author.name.is_empty()
+                    && let Some(ref card_art) = top_artist_for_card
+                {
+                    Arc::make_mut(s).author = card_art.clone();
+                }
+                let hint = filter.unwrap_or_else(|| item_kind_hint(renderer));
+                push_search_item(&mut results, &mut seen, parsed, hint);
+            }
+        }
     }
 
-    for shelf in find_all_by_key(&data, "musicShelfRenderer") {
+    // 2. Parse categorized musicShelfRenderer sections (used in filtered searches)
+    for shelf in find_all_by_key(data, "musicShelfRenderer") {
         let shelf_title = runs_text(shelf.get("title").unwrap_or(&Value::Null)).to_lowercase();
         let contents = shelf
             .get("contents")
@@ -497,8 +594,11 @@ pub async fn search(
             let Some(parsed) = parse_responsive_item(renderer) else {
                 continue;
             };
-            let bucket_hint = filter.unwrap_or_else(|| {
-                if shelf_title.contains("song") {
+            let hint = filter.unwrap_or_else(|| {
+                let item_hint = item_kind_hint(renderer);
+                if !item_hint.is_empty() {
+                    item_hint
+                } else if shelf_title.contains("song") {
                     "songs"
                 } else if shelf_title.contains("video") {
                     "videos"
@@ -512,28 +612,30 @@ pub async fn search(
                     ""
                 }
             });
-
-            match parsed {
-                SearchItem::Song(song) => {
-                    if bucket_hint == "videos" {
-                        results.videos.push(song);
-                    } else {
-                        results.songs.push(song);
-                    }
-                }
-                SearchItem::Group(group) => {
-                    if bucket_hint == "albums" || group.yt_id.starts_with("MPREb") || group.yt_id.starts_with("OLAK") {
-                        results.albums.push(group);
-                    } else {
-                        results.playlists.push(group);
-                    }
-                }
-                SearchItem::Artist(artist) => results.artists.push(artist),
-            }
+            push_search_item(&mut results, &mut seen, parsed, hint);
         }
     }
 
-    Ok(results)
+    // 3. Parse ungrouped itemSectionRenderer items (YouTube Music WEB_REMIX main search results!)
+    for section in find_all_by_key(data, "itemSectionRenderer") {
+        let contents = section
+            .get("contents")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for c in contents {
+            let Some(renderer) = c.get("musicResponsiveListItemRenderer") else {
+                continue;
+            };
+            let Some(parsed) = parse_responsive_item(renderer) else {
+                continue;
+            };
+            let hint = filter.unwrap_or_else(|| item_kind_hint(renderer));
+            push_search_item(&mut results, &mut seen, parsed, hint);
+        }
+    }
+
+    results
 }
 
 fn extract_video_id_from_url(input: &str) -> Option<String> {
@@ -1423,5 +1525,101 @@ mod tests {
             }]
         });
         assert_eq!(find_continuation_token(&sample).as_deref(), Some("CONT_123"));
+    }
+
+    #[test]
+    fn parses_item_section_search_results() {
+        let sample = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "song1234567" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Aerodynamic" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song" }, { "text": " • " }, { "text": "Daft Punk" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "vid12345678" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Da Funk" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Video" }, { "text": " • " }, { "text": "Daft Punk" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_abc" } },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Discovery" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "Daft Punk" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL123" } },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Best Of" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Playlist" }, { "text": " • " }, { "text": "YT Music" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UCartist123" } },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Weeknd" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist" }, { "text": " • " }, { "text": "262M monthly audience" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let res = parse_search_response(&sample, None);
+        assert_eq!(res.songs.len(), 1);
+        assert_eq!(res.videos.len(), 1);
+        assert_eq!(res.albums.len(), 1);
+        assert_eq!(res.playlists.len(), 1);
+        assert_eq!(res.artists.len(), 1);
+        assert_eq!(res.songs[0].title, "Aerodynamic");
+        assert_eq!(res.videos[0].title, "Da Funk");
+        assert_eq!(res.albums[0].title, "Discovery");
+        assert_eq!(res.playlists[0].title, "Best Of");
+        assert_eq!(res.artists[0].name, "The Weeknd");
     }
 }
