@@ -28,7 +28,7 @@ pub fn show_about_dialog(parent: &impl IsA<gtk::Widget>) {
     let about = adw::AboutDialog::builder()
         .application_name("Polyphony")
         .version(VERSION)
-        .application_icon("audio-x-generic")
+        .application_icon("io.github.iacobucci.Polyphony")
         .developer_name("Valerio Iacobucci")
         .comments("Native Rust GTK4/Libadwaita YouTube Music client compatible with Monophony.")
         .license_type(gtk::License::Custom)

@@ -1,5 +1,7 @@
 # Polyphony
 
+![](./data/icons/io.github.iacobucci.Polyphony-symbolic.svg)
+
 A fast, lightweight, native **Rust** rewrite of [Monophony](https://gitlab.com/zehkira/monophony) built with **GTK4**, **Libadwaita**, **GStreamer** (`playbin3`), **Tokio**, **Reqwest**, and **zbus**.
 
 Designed to dramatically lower CPU and memory usage compared to the Python version while reusing the exact same configuration files and keys (`~/.config/monophony/`).
