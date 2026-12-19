@@ -59,6 +59,15 @@ impl YtClient {
         stream::resolve_audio_uri(&self.http, video_id, cancel).await
     }
 
+    pub async fn resolve_audio_uri_with_options(
+        &self,
+        video_id: &str,
+        force_ytdlp: bool,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        stream::resolve_audio_uri_with_options(&self.http, video_id, force_ytdlp, cancel).await
+    }
+
     pub async fn get_song(&self, video_id: &str) -> Option<Arc<Song>> {
         innertube::get_song(&self.http, video_id).await
     }

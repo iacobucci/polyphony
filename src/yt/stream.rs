@@ -17,14 +17,14 @@ const VISIONOS_CLIENT_VERSION: &str = "1.02";
 const VISIONOS_CLIENT_ID: &str = "101";
 
 static VISITOR_DATA: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
-static RE_VISITOR_DATA: LazyLock<Regex> =
+static RE_SW_VISITOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""(Cg[A-Za-z0-9%_-]{30,})""#).unwrap());
+static RE_WATCH_VISITOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""visitorData":"([^"]+)""#).unwrap());
 
-async fn get_visitor_data(http: &Client, force_refresh: bool) -> Option<String> {
+async fn get_cached_visitor_data(http: &Client) -> Option<String> {
     let mut guard = VISITOR_DATA.lock().await;
-    if !force_refresh
-        && let Some(ref vd) = *guard
-    {
+    if let Some(ref vd) = *guard {
         return Some(vd.clone());
     }
     let resp = http
@@ -35,72 +35,131 @@ async fn get_visitor_data(http: &Client, force_refresh: bool) -> Option<String> 
         .await
         .ok()?;
     let text = resp.text().await.ok()?;
-    let vd = RE_VISITOR_DATA
+    let vd = RE_SW_VISITOR
         .captures(&text)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())?;
-    tracing::debug!("Fetched YouTube visitorData ({} bytes)", vd.len());
+    tracing::debug!("Fetched YouTube visitorData from sw.js_data ({} bytes)", vd.len());
     *guard = Some(vd.clone());
     Some(vd)
 }
 
+async fn fetch_watch_visitor_data(http: &Client, video_id: &str) -> Option<String> {
+    let resp = http
+        .get(format!("https://www.youtube.com/watch?v={video_id}"))
+        .timeout(Duration::from_secs(8))
+        .header(reqwest::header::USER_AGENT, VISIONOS_UA)
+        .send()
+        .await
+        .ok()?;
+    let text = resp.text().await.ok()?;
+    let vd = RE_WATCH_VISITOR
+        .captures(&text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())?;
+    tracing::debug!("Fetched watch-page visitorData for {video_id} ({} bytes)", vd.len());
+    *VISITOR_DATA.lock().await = Some(vd.clone());
+    Some(vd)
+}
+
+/// Verifies that a direct GET without a Range header returns HTTP 2xx, matching GStreamer `souphttpsrc`.
+async fn probe_url_accessible(http: &Client, url: &str) -> bool {
+    let Ok(resp) = http
+        .get(url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let ok = resp.status().is_success();
+    if !ok {
+        tracing::debug!("Audio URL probe returned HTTP {}", resp.status());
+    }
+    // Dropping `resp` closes the connection immediately without downloading the body.
+    ok
+}
+
 /// Resolves a direct audio stream URL compatible with GStreamer `souphttpsrc`.
-/// Tier 1: Native Rust InnerTube `VISIONOS 1.02` + `visitorData` (0 subprocesses, ~0 MB RAM overhead).
-/// Tier 2: Cancelable on-demand `yt-dlp` CLI fallback (never kept resident in memory).
+/// Tier 1: Native Rust InnerTube `VISIONOS 1.02` + cached `visitorData` (with HTTP 200 probe).
+/// Tier 2: Refresh `visitorData` from the video's `watch` page and retry `VISIONOS 1.02`.
+/// Tier 3: Cancelable on-demand `yt-dlp` CLI fallback (never kept resident in memory).
 pub async fn resolve_audio_uri(
     http: &Client,
     video_id: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    resolve_audio_uri_inner(http, video_id, false, cancel).await
+}
+
+pub async fn resolve_audio_uri_with_options(
+    http: &Client,
+    video_id: &str,
+    force_ytdlp: bool,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    resolve_audio_uri_inner(http, video_id, force_ytdlp, cancel).await
+}
+
+async fn resolve_audio_uri_inner(
+    http: &Client,
+    video_id: &str,
+    force_ytdlp: bool,
     cancel: &CancellationToken,
 ) -> Option<String> {
     if video_id.is_empty() || cancel.is_cancelled() {
         return None;
     }
 
-    // Tier 1: Native InnerTube VISIONOS 1.02 (no 403 on GStreamer souphttpsrc, no PO token needed)
-    for force_refresh in [false, true] {
-        if cancel.is_cancelled() {
-            return None;
+    if !force_ytdlp {
+        // Tier 1: cached visitorData (fast path)
+        if let Some(vd) = tokio::select! {
+            _ = cancel.cancelled() => return None,
+            v = get_cached_visitor_data(http) => v,
+        } && let Some(url) = try_and_probe(http, video_id, &vd, cancel).await
+        {
+            tracing::debug!("Resolved {video_id} via native InnerTube (VISIONOS)");
+            return Some(url);
         }
-        let vd = tokio::select! {
+
+        // Tier 2: fresh visitorData from watch page (fixes per-video 403 on some tracks)
+        if let Some(vd) = tokio::select! {
             _ = cancel.cancelled() => return None,
-            v = get_visitor_data(http, force_refresh) => v,
-        };
-        let Some(visitor_data) = vd else {
-            break;
-        };
-        let res = tokio::select! {
-            _ = cancel.cancelled() => return None,
-            r = try_visionos_player(http, video_id, &visitor_data) => r,
-        };
-        match res {
-            PlayerAttempt::Url(url) => {
-                tracing::debug!("Resolved {video_id} via native InnerTube (VISIONOS)");
-                return Some(url);
-            }
-            PlayerAttempt::RetryVisitorData if !force_refresh => {
-                tracing::debug!("Refreshing visitorData for {video_id}");
-                continue;
-            }
-            _ => break,
+            v = fetch_watch_visitor_data(http, video_id) => v,
+        } && let Some(url) = try_and_probe(http, video_id, &vd, cancel).await
+        {
+            tracing::debug!("Resolved {video_id} via native InnerTube (VISIONOS watch-page visitorData)");
+            return Some(url);
         }
     }
 
-    // Tier 2: On-demand yt-dlp CLI fallback (serialized)
+    // Tier 3: On-demand yt-dlp CLI fallback (serialized)
     tracing::debug!("Falling back to yt-dlp CLI for {video_id}");
     resolve_via_ytdlp(video_id, cancel).await
 }
 
-enum PlayerAttempt {
-    Url(String),
-    RetryVisitorData,
-    Failed,
+async fn try_and_probe(
+    http: &Client,
+    video_id: &str,
+    visitor_data: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let url = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        r = try_visionos_player(http, video_id, visitor_data) => r?,
+    };
+    let ok = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        p = probe_url_accessible(http, &url) => p,
+    };
+    if ok { Some(url) } else { None }
 }
 
 async fn try_visionos_player(
     http: &Client,
     video_id: &str,
     visitor_data: &str,
-) -> PlayerAttempt {
+) -> Option<String> {
     let body = json!({
         "videoId": video_id,
         "context": {
@@ -120,7 +179,7 @@ async fn try_visionos_player(
         "racyCheckOk": true
     });
 
-    let Ok(resp) = http
+    let resp = http
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         .timeout(Duration::from_secs(8))
         .header(reqwest::header::USER_AGENT, VISIONOS_UA)
@@ -130,32 +189,22 @@ async fn try_visionos_player(
         .json(&body)
         .send()
         .await
-    else {
-        return PlayerAttempt::Failed;
-    };
+        .ok()?;
 
     if !resp.status().is_success() {
         tracing::debug!("VISIONOS player HTTP {} for {video_id}", resp.status());
-        return PlayerAttempt::Failed;
+        return None;
     }
-    let Ok(data) = resp.json::<Value>().await else {
-        return PlayerAttempt::Failed;
-    };
+    let data = resp.json::<Value>().await.ok()?;
     let status = data
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if status == "LOGIN_REQUIRED" {
-        return PlayerAttempt::RetryVisitorData;
-    }
     if status != "OK" {
         tracing::debug!("VISIONOS playabilityStatus={status} for {video_id}");
-        return PlayerAttempt::Failed;
+        return None;
     }
-    match pick_best_audio_url(&data) {
-        Some(url) => PlayerAttempt::Url(url),
-        None => PlayerAttempt::Failed,
-    }
+    pick_best_audio_url(&data)
 }
 
 fn pick_best_audio_url(data: &Value) -> Option<String> {
@@ -165,7 +214,6 @@ fn pick_best_audio_url(data: &Value) -> Option<String> {
 
     let mut best: Option<(i32, u64, String)> = None;
     for fmt in formats {
-        // Only take direct unencrypted URLs (skip signatureCipher which needs JS fallback)
         let Some(url) = fmt.get("url").and_then(Value::as_str) else {
             continue;
         };
@@ -179,7 +227,6 @@ fn pick_best_audio_url(data: &Value) -> Option<String> {
         }
         let itag = fmt.get("itag").and_then(Value::as_i64).unwrap_or(0);
         let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-        // Prefer opus (251) > m4a/aac (140) > other opus/webm > other audio
         let priority = match itag {
             251 => 40,
             140 => 30,

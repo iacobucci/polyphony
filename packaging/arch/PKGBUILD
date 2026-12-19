@@ -1,6 +1,6 @@
 # Maintainer: Valerio Iacobucci
 pkgname=polyphony-bin
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Native Rust GTK4/Libadwaita YouTube Music client with GNOME Shell search provider"
 arch=('x86_64')
@@ -24,8 +24,9 @@ optdepends=(
 )
 provides=('polyphony')
 conflicts=('polyphony')
+options=('!debug' '!strip')
 source=("https://github.com/iacobucci/polyphony/releases/download/v${pkgver}/polyphony-${pkgver}-x86_64-linux.tar.gz")
-sha256sums=('0340d65edeb7b47ec0761c06ccfa6a92f42be5e90e6f6b06f953160de5547f98')
+sha256sums=('89948e182213417f8107b75f110f1ad2ab0dca141d7f11c045d04c67c85c5471')
 
 package() {
     local _dir="${srcdir}/polyphony-${pkgver}-x86_64-linux"

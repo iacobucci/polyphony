@@ -74,6 +74,8 @@ struct PlayerInner {
     start_position_ns: i64,
     last_known_pos_ns: i64,
     retry_counts: HashMap<String, u32>,
+    error_handled_for_gen: u64,
+    playback_gen: u64,
 
     uri_cancel: Option<CancellationToken>,
     radio_cancel: Option<CancellationToken>,
@@ -138,6 +140,8 @@ impl Player {
             start_position_ns: 0,
             last_known_pos_ns: 0,
             retry_counts: HashMap::new(),
+            error_handled_for_gen: 0,
+            playback_gen: 0,
             uri_cancel: None,
             radio_cancel: None,
             radio_continuation: None,
@@ -276,8 +280,20 @@ impl Player {
     }
 
     pub fn play(&self, song: Arc<Song>, group: Group, start_pos_ns: i64) {
-        let (yt, same_queue) = {
+        self.play_internal(song, group, start_pos_ns, false);
+    }
+
+    fn play_internal(
+        &self,
+        song: Arc<Song>,
+        group: Group,
+        start_pos_ns: i64,
+        force_ytdlp: bool,
+    ) {
+        let (yt, same_queue, play_gen) = {
             let mut g = self.inner.borrow_mut();
+            g.playback_gen = g.playback_gen.wrapping_add(1);
+            let play_gen = g.playback_gen;
             if let Some(c) = g.uri_cancel.take() {
                 c.cancel();
             }
@@ -312,7 +328,7 @@ impl Player {
             g.buffering = false;
             g.played_ids.insert(song.yt_id.clone());
             let _ = g.playbin.set_state(gst::State::Ready);
-            (g.yt.clone(), same)
+            (g.yt.clone(), same, play_gen)
         };
 
         let queue_snap = self.queue();
@@ -352,7 +368,9 @@ impl Player {
             self.trigger_prefetch();
             return;
         }
-        if let Some(cached_uri) = cache::get_cached_uri(&song.yt_id) {
+        if !force_ytdlp
+            && let Some(cached_uri) = cache::get_cached_uri(&song.yt_id)
+        {
             self.start_gst_uri(&song, &cached_uri);
             self.trigger_prefetch();
             return;
@@ -366,7 +384,9 @@ impl Player {
         let vid = song.yt_id.clone();
         priority::spawn(async move {
             let _prio = UserPriorityGuard::acquire();
-            let uri = yt.resolve_audio_uri(&vid, &cancel).await;
+            let uri = yt
+                .resolve_audio_uri_with_options(&vid, force_ytdlp, &cancel)
+                .await;
             if let Some(ref u) = uri {
                 cache::save_cached_uri(&vid, u);
             }
@@ -385,9 +405,7 @@ impl Player {
                 return;
             };
             let p = Player { inner: rc };
-            let still_current = p
-                .current_song()
-                .is_some_and(|s| s.yt_id == song_clone.yt_id);
+            let still_current = p.inner.borrow().playback_gen == play_gen;
             if !still_current {
                 return;
             }
@@ -456,13 +474,33 @@ impl Player {
         use gst::MessageView;
         match msg.view() {
             MessageView::Error(err) => {
+                // Ignore cascading duplicate errors (e.g. Forbidden -> Internal data stream -> Can't typefind)
+                let already_handled = {
+                    let mut g = self.inner.borrow_mut();
+                    let cur = g.playback_gen;
+                    let handled = g.error_handled_for_gen == cur;
+                    if !handled {
+                        g.error_handled_for_gen = cur;
+                    }
+                    handled
+                };
+                if already_handled {
+                    return;
+                }
+                let err_text = err.error().to_string();
+                let debug_text = err.debug().map(|d| d.to_string()).unwrap_or_default();
+                let is_403 = err_text.contains("Forbidden") || debug_text.contains("403");
                 tracing::warn!(
-                    "GStreamer error: {} ({:?})",
-                    err.error(),
-                    err.debug()
+                    "GStreamer error: {err_text} ({:?})",
+                    if debug_text.is_empty() {
+                        None
+                    } else {
+                        Some(debug_text)
+                    }
                 );
                 let current = self.current_song();
                 if let Some(song) = current {
+                    let _ = self.inner.borrow().playbin.set_state(gst::State::Null);
                     cache::invalidate_cached_uri(&song.yt_id);
                     let (retries, pos) = {
                         let mut g = self.inner.borrow_mut();
@@ -472,7 +510,7 @@ impl Player {
                     };
                     if retries <= MAX_RETRIES {
                         let q = self.queue();
-                        self.play(song, q, pos);
+                        self.play_internal(song, q, pos, is_403);
                     } else {
                         self.inner.borrow_mut().retry_counts.remove(&song.yt_id);
                         self.next(false);
